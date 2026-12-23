@@ -977,6 +977,7 @@ impl VirtualDisplayManager {
         let hw = &*self.inner.hw;
         let deadline = Instant::now() + timeout;
         let mut last_rc = None;
+        let mut force_reset_modes = false;
         loop {
             let (active, _) = hw.query_config(QDC_ONLY_ACTIVE_PATHS)?;
             if matches_exact_targets(&active, required)
@@ -1036,6 +1037,11 @@ impl VirtualDisplayManager {
                 }
             }
             if plan.len() == required.len() {
+                if force_reset_modes {
+                    reset_path_modes(&mut plan);
+                    uses_modes = false;
+                }
+                let attempt_used_modes = uses_modes;
                 let rc = apply_ccd_plan(hw, &mut plan, &mut modes, uses_modes);
                 if rc == ERROR_SUCCESS.0 as i32 {
                     *applied_once = true;
@@ -1051,12 +1057,19 @@ impl VirtualDisplayManager {
                             return Ok(());
                         }
                     }
+                    if attempt_used_modes {
+                        force_reset_modes = true;
+                    }
                     if Instant::now() < deadline {
                         let _ = hw.sudo_ping();
                     }
                     continue;
                 } else {
                     last_rc = Some(rc);
+                    if attempt_used_modes && !force_reset_modes && matches!(rc, 31 | 87 | 1610 | 50) {
+                        force_reset_modes = true;
+                        continue;
+                    }
                 }
             }
             let _ = hw.sudo_ping();
@@ -2343,6 +2356,39 @@ impl VirtualDisplayManager {
         }
         self.notify();
         res
+    }
+
+    /// Silently installs the embedded SudoVDA driver when elevated/SYSTEM and currently
+    /// `NotInstalled`. Unlike manual `install_driver()`, clears `driver_override` on failure
+    /// so privacy mode can cleanly fall back to the black-screen overlay now and on future retries.
+    pub fn try_auto_install_driver(&self) -> Result<DriverState> {
+        if !self.inner.hw.is_elevated() {
+            bail!("insufficient privileges for silent virtual display driver install");
+        }
+        let _op = self.inner.op_lock.lock().unwrap();
+        if self.inner.hw.driver_probe() == DriverState::Installed {
+            let mut st = self.inner.state.lock().unwrap();
+            st.driver_override = None;
+            st.driver_probe_cache = Some((Instant::now(), DriverState::Installed));
+            return Ok(DriverState::Installed);
+        }
+        self.inner.state.lock().unwrap().driver_override = Some(DriverState::Installing);
+        self.notify();
+        self.inner.hw.before_driver_write();
+        let res = vdisplay_driver::install_driver();
+        let probed = if res.is_ok() {
+            let p = self.inner.hw.driver_probe();
+            if p == DriverState::Installed { p } else { DriverState::Installed }
+        } else {
+            self.inner.hw.driver_probe()
+        };
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            st.driver_override = None;
+            st.driver_probe_cache = Some((Instant::now(), probed.clone()));
+        }
+        self.notify();
+        res.map(|()| probed)
     }
 
     pub fn uninstall_driver(&self) -> Result<()> {

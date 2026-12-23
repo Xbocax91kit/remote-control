@@ -415,6 +415,8 @@ mod property_tests {
         saw_unavailable_in_plan: bool,
         /// Inject a specific SetDisplayConfig return code when set.
         force_sdc_rc: Option<i32>,
+        /// Simulate hybrid-GPU eDP disconnect returning ERROR_GEN_FAILURE (31) whenever modes is supplied.
+        fail_rc31_with_modes: bool,
         /// Record whether SetDisplayConfig was called with modes=None while force_sdc_rc was active.
         saw_modes_none_with_forced_rc: bool,
         /// Record GUIDs passed to sudo_remove.
@@ -494,6 +496,7 @@ mod property_tests {
                     unavailable_targets: Vec::new(),
                     saw_unavailable_in_plan: false,
                     force_sdc_rc: None,
+                    fail_rc31_with_modes: false,
                     saw_modes_none_with_forced_rc: false,
                     sudo_remove_calls: Vec::new(),
                     sdc_target_plans: Vec::new(),
@@ -664,6 +667,9 @@ mod property_tests {
                     st.saw_modes_none_with_forced_rc = true;
                 }
                 return rc;
+            }
+            if st.fail_rc31_with_modes && modes.is_some() {
+                return 31; // ERROR_GEN_FAILURE
             }
             if st.wake_physical_and_fail_sdc {
                 return 87;
@@ -1572,6 +1578,34 @@ mod property_tests {
             "final SetDisplayConfig must isolate only the virtual display"
         );
         assert!(mgr.is_physical_privacy_active());
+
+        mgr.shutdown(false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_ccd_falls_back_to_reset_modes_on_hybrid_gpu_rc31() {
+        let hw = FakeHw::new_with_physicals(false);
+        let (mgr, dir) = make_fake_manager(hw.clone(), "privacy_hybrid_rc31_reset_modes");
+
+        // Pre-activate a virtual display so apply_privacy_ccd starts with uses_modes = true,
+        // then simulate a hybrid-GPU eDP disconnect failing with rc=31 whenever modes is supplied.
+        let v = mgr.add_remote("p1", "P1", DisplayKind::Temporary, 1920, 1080, 60, 100).unwrap();
+        let virt_tid = v.target_id & 0xFFFF;
+        hw.st.lock().unwrap().fail_rc31_with_modes = true;
+
+        mgr.set_physical_privacy(true, "p1", "P1", DesiredSpec::default()).unwrap();
+        assert!(mgr.is_physical_privacy_active());
+        let st = hw.st.lock().unwrap();
+        assert!(
+            !st.targets.iter().any(|t| !t.is_virtual && t.active),
+            "physical displays must be disabled after force_reset_modes fallback"
+        );
+        assert!(
+            st.targets.iter().any(|t| t.base_target_id == virt_tid && t.active),
+            "virtual display must remain active in isolated privacy topology"
+        );
+        drop(st);
 
         mgr.shutdown(false);
         let _ = std::fs::remove_dir_all(&dir);
