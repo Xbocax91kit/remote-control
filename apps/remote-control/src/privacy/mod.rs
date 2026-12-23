@@ -266,6 +266,30 @@ impl PrivacyController {
         self.driver_state() == DriverState::Installed
     }
 
+    pub(super) fn resolve_driver_state_for_physical(
+        probe: impl FnOnce() -> DriverState,
+        auto_install: impl FnOnce() -> Result<DriverState>,
+    ) -> DriverState {
+        let state = probe();
+        if state != DriverState::NotInstalled {
+            return state;
+        }
+        match auto_install() {
+            Ok(DriverState::Installed) => {
+                log!("privacy: auto-installed embedded SudoVDA driver for physical privacy screen");
+                DriverState::Installed
+            }
+            Ok(other) => {
+                log!("privacy: SudoVDA auto-install ended in {other:?}; falling back to black-screen overlay");
+                DriverState::NotInstalled
+            }
+            Err(e) => {
+                log!("privacy: SudoVDA auto-install unavailable ({e:#}); falling back to black-screen overlay");
+                DriverState::NotInstalled
+            }
+        }
+    }
+
     pub fn active_lease_id(&self) -> Option<u64> {
         self.inner.lease.lock().unwrap().as_ref().map(|l| l.lease_id)
     }
@@ -445,7 +469,20 @@ impl PrivacyController {
         close_detached: impl FnOnce(),
     ) -> Result<PrivacyEnableOutcome> {
         let deps = EnableDeps {
-            driver_state: Box::new(|| self.driver_state()),
+            driver_state: Box::new(|| {
+                Self::resolve_driver_state_for_physical(
+                    || self.driver_state(),
+                    || {
+                        if !(self.inner.service || crate::vdisplay_driver::is_elevated()) {
+                            bail!("process is neither service nor elevated");
+                        }
+                        let Some(vd) = &self.inner.vdisplay else {
+                            bail!("virtual display manager unavailable");
+                        };
+                        vd.try_auto_install_driver()
+                    },
+                )
+            }),
             physical_healthy: Box::new(|| self.physical_display_healthy()),
             attach_physical: Box::new(|pid, pname, s| {
                 let Some(vd) = &self.inner.vdisplay else {

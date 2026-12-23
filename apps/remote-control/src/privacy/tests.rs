@@ -604,3 +604,41 @@ fn overlay_break_records_broken_lease_distinguished_from_manual_disable() {
     assert!(!ctrl.was_overlay_lease_broken(out1.lease_id));
     let _ = std::fs::remove_dir_all(key.parent().unwrap());
 }
+
+#[test]
+fn auto_install_driver_promotes_not_installed_to_physical_or_falls_back_cleanly() {
+    let installed = PrivacyController::resolve_driver_state_for_physical(
+        || DriverState::NotInstalled,
+        || Ok(DriverState::Installed),
+    );
+    assert_eq!(installed, DriverState::Installed);
+
+    let failed = PrivacyController::resolve_driver_state_for_physical(
+        || DriverState::NotInstalled,
+        || bail!("not elevated"),
+    );
+    assert_eq!(failed, DriverState::NotInstalled);
+
+    let already = PrivacyController::resolve_driver_state_for_physical(
+        || DriverState::Installed,
+        || panic!("must not auto-install when already installed"),
+    );
+    assert_eq!(already, DriverState::Installed);
+
+    let key = temp_key_path("auto-install-physical");
+    let ctrl = PrivacyController::new(key.clone(), true, None);
+    let mut deps = physical_deps("priv-slot-0", true, Arc::new(AtomicBool::new(false)));
+    deps.driver_state = Box::new(|| {
+        PrivacyController::resolve_driver_state_for_physical(
+            || DriverState::NotInstalled,
+            || Ok(DriverState::Installed),
+        )
+    });
+    let out = ctrl
+        .enable_inner_with(None, "owner-a", "A", None, true, PrivacyRequest::Manual, || {}, deps)
+        .unwrap();
+    assert_eq!(out.display_id.as_deref(), Some("priv-slot-0"));
+    assert!(ctrl.is_physical_active());
+    ctrl.shutdown_with(true, false, || Ok(()), |_, _| true).unwrap();
+    let _ = std::fs::remove_dir_all(key.parent().unwrap());
+}
