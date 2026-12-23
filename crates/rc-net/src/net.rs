@@ -3,7 +3,7 @@
 
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -891,6 +891,42 @@ pub fn invalidate_ipv6_detour_cache() {
     IPV6_DETOUR.invalidate();
 }
 
+static IPV6_DETOUR_CLASSIFIER: RwLock<Option<fn(Ipv6Addr) -> bool>> = RwLock::new(None);
+
+/// Registers the process-wide interface-aware classifier for non-public outbound IPv6
+/// source addresses. The classifier receives a ULA (`fc00::/7`) source address and
+/// returns `true` when it is a genuine detour (TUN/VPN virtual adapter or asymmetric
+/// side-router while a physical NIC also holds global `2000::/3` IPv6), or `false`
+/// when it is legitimate pure-NAT66 ULA on a physical NIC with no local global IPv6.
+pub fn set_ipv6_detour_classifier(classifier: fn(Ipv6Addr) -> bool) {
+    *IPV6_DETOUR_CLASSIFIER.write().unwrap_or_else(|e| e.into_inner()) = Some(classifier);
+    invalidate_ipv6_detour_cache();
+}
+
+/// Pure IPv6 outbound source verdict given a ULA detour predicate:
+/// - `2000::/3` global unicast -> `None` (native public IPv6, allowed)
+/// - non-ULA (`fe80::/10`, `::1`, `::`, etc.) -> `Some(src)` (unroutable / transient, disabled)
+/// - `fc00::/7` ULA -> `Some(src)` when `is_detour_ula(src)` is true, else `None` (pure NAT66, allowed)
+pub fn classify_ipv6_detour_with(
+    src: Ipv6Addr,
+    is_detour_ula: impl FnOnce(Ipv6Addr) -> bool,
+) -> Option<Ipv6Addr> {
+    if is_public_v6(&src) {
+        None
+    } else if !src.is_unique_local() {
+        Some(src)
+    } else if is_detour_ula(src) {
+        Some(src)
+    } else {
+        None
+    }
+}
+
+fn is_ipv6_detour_source(src: Ipv6Addr) -> Option<Ipv6Addr> {
+    let f = *IPV6_DETOUR_CLASSIFIER.read().unwrap_or_else(|e| e.into_inner());
+    classify_ipv6_detour_with(src, |ula| f.map_or(true, |classify| classify(ula)))
+}
+
 /// Never run a cold route lookup (or wait for one) on the async worker.
 pub async fn ipv6_detour_async() -> Option<Ipv6Addr> {
     tokio::task::spawn_blocking(ipv6_detour).await.expect("IPv6 route probe task failed")
@@ -924,10 +960,12 @@ fn probe_ipv6_detour() -> Option<Ipv6Addr> {
             continue;
         }
         match s.local_addr().ok() {
-            Some(SocketAddr::V6(a)) if is_public_v6(a.ip()) => return None,
-            Some(SocketAddr::V6(a)) => {
-                detour.get_or_insert(*a.ip());
-            }
+            Some(SocketAddr::V6(a)) => match is_ipv6_detour_source(*a.ip()) {
+                None => return None,
+                Some(ip) => {
+                    detour.get_or_insert(ip);
+                }
+            },
             _ => continue,
         }
     }
@@ -1204,6 +1242,16 @@ mod tests {
         assert_eq!(cache.get_or_probe(|| panic!("negative result was not cached")), None);
         cache.sample.lock().unwrap().as_mut().unwrap().0 -= IPV6_DETOUR_TTL;
         assert_eq!(cache.get_or_probe(|| ula), ula);
+    }
+
+    #[test]
+    fn classify_ipv6_detour_distinguishes_public_link_local_tun_side_router_and_pure_nat66() {
+        let v6 = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        assert_eq!(classify_ipv6_detour_with(v6("2001:4860:4860::8888"), |_| true), None);
+        assert_eq!(classify_ipv6_detour_with(v6("fe80::1"), |_| false), Some(v6("fe80::1")));
+        assert_eq!(classify_ipv6_detour_with(v6("::1"), |_| false), Some(v6("::1")));
+        assert_eq!(classify_ipv6_detour_with(v6("fdfe:dcba:9876::1"), |_| true), Some(v6("fdfe:dcba:9876::1")));
+        assert_eq!(classify_ipv6_detour_with(v6("fd0d:ade0:750f::10"), |_| false), None);
     }
 
     #[test]
