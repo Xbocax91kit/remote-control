@@ -532,7 +532,7 @@ pub(super) fn look_bar() -> Look {
         privacy_allowed: false,
         privacy_auto: false,
         lock_on_disconnect: false,
-        privacy_overlay: true,
+        privacy_overlay: !cfg!(windows),
         remember_vdisplays: false,
         remembered_vdisplay_count: 0,
         vdisplay_memory_supported: false,
