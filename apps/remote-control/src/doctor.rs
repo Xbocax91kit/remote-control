@@ -564,7 +564,8 @@ struct LocalEnv {
     primary_physical: Option<AdapterSummary>,
     all_local_v4: Vec<Ipv4Addr>,
     all_global_v6: Vec<Ipv6Addr>,
-    has_nat66_ula_v6: bool,
+    nat66_ula_v6: Option<Ipv6Addr>,
+    stun_fallback_v6: Option<std::net::SocketAddrV6>,
     virtual_lans: Vec<String>,
     tun_adapter_name: Option<String>,
     /// Set when international traffic (1.1.1.1) routes via TUN while domestic traffic (223.5.5.5)
@@ -604,7 +605,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             rc_relay::tls::ca(),
             RelayDiagnoseConfig {
                 en: is_en(),
-                local_has_v6: !local.all_global_v6.is_empty() || local.has_nat66_ula_v6,
+                local_has_v6: !local.all_global_v6.is_empty() || local.nat66_ula_v6.is_some(),
                 v6_detoured: local.ipv6_detour.is_some(),
                 include_port_in_labels: true,
                 short_public_names: false,
@@ -615,6 +616,15 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
         probe_router_url(gw_v4),
     );
     local.router_url = router_url;
+
+    let iroh_udp_v6 = relay_diag.net_report.as_ref().is_some_and(|r| r.udp_v6);
+    let has_local_v6 = !local.all_global_v6.is_empty() || local.nat66_ula_v6.is_some();
+    if !iroh_udp_v6 && has_local_v6 && local.ipv6_detour.is_none() {
+        local.stun_fallback_v6 = tokio::task::spawn_blocking(probe_stun_ipv6_fallback)
+            .await
+            .ok()
+            .flatten();
+    }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let pub_qad_best = relay_diag.public_summary.best_qad_ms();
@@ -707,7 +717,7 @@ fn inspect_local_env() -> LocalEnv {
     let mut physical_candidates: Vec<AdapterSummary> = Vec::new();
     let mut all_local_v4: Vec<Ipv4Addr> = Vec::new();
     let mut all_global_v6: Vec<Ipv6Addr> = Vec::new();
-    let mut has_nat66_ula_v6 = false;
+    let mut nat66_ula_v6: Option<Ipv6Addr> = None;
     let mut virtual_lans: Vec<String> = Vec::new();
     let mut ipv6_detour_tun: Option<String> = None;
 
@@ -768,8 +778,8 @@ fn inspect_local_env() -> LocalEnv {
         if !is_vm {
             all_local_v4.extend(ipv4s.iter().copied());
             all_global_v6.extend(global_v6s.iter().copied());
-            if !is_tun && !is_vlan && ipv6_detour.is_none() {
-                let has_physical_ula = iface
+            if !is_tun && !is_vlan && ipv6_detour.is_none() && nat66_ula_v6.is_none() {
+                nat66_ula_v6 = iface
                     .ipv6
                     .iter()
                     .zip(
@@ -779,14 +789,12 @@ fn inspect_local_env() -> LocalEnv {
                             .map(Some)
                             .chain(std::iter::repeat(None)),
                     )
-                    .any(|(n, f)| {
+                    .find_map(|(n, f)| {
                         let ip = n.addr();
-                        (ip.segments()[0] & 0xfe00) == 0xfc00
-                            && f.is_none_or(|fl| !fl.deprecated && !fl.tentative)
+                        ((ip.segments()[0] & 0xfe00) == 0xfc00
+                            && f.is_none_or(|fl| !fl.deprecated && !fl.tentative))
+                            .then_some(ip)
                     });
-                if has_physical_ula {
-                    has_nat66_ula_v6 = true;
-                }
             }
         }
 
@@ -891,7 +899,8 @@ fn inspect_local_env() -> LocalEnv {
         primary_physical,
         all_local_v4,
         all_global_v6,
-        has_nat66_ula_v6,
+        nat66_ula_v6,
+        stun_fallback_v6: None,
         virtual_lans,
         tun_adapter_name,
         split_tun_adapter_name,
@@ -1702,6 +1711,98 @@ fn fix_set_private_network(_network_id: &str) -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
+// Domestic/Anycast IPv6 STUN fallback (RFC 5389) when overseas iroh QAD is blocked
+// ---------------------------------------------------------------------------
+
+const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_IPV6_SERVERS: [(&str, u16); 2] = [
+    ("stun.hitv.com", 3478),
+    ("stun.cloudflare.com", 3478),
+];
+
+fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&0x0001u16.to_be_bytes()); // Binding Request
+    req[2..4].copy_from_slice(&0u16.to_be_bytes());      // Length = 0
+    req[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    req[8..20].copy_from_slice(&tx_id);
+    req
+}
+
+fn parse_stun_mapped_v6(buf: &[u8], expected_tx_id: &[u8; 12]) -> Option<std::net::SocketAddrV6> {
+    if buf.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([buf[0], buf[1]]);
+    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    let cookie = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if msg_type != 0x0101 || cookie != STUN_MAGIC_COOKIE || &buf[8..20] != expected_tx_id {
+        return None;
+    }
+    let end = (20 + msg_len).min(buf.len());
+    let mut off = 20;
+    let mut fallback_mapped = None;
+    while off + 4 <= end {
+        let attr_type = u16::from_be_bytes([buf[off], buf[off + 1]]);
+        let attr_len = u16::from_be_bytes([buf[off + 2], buf[off + 3]]) as usize;
+        off += 4;
+        if off + attr_len > end {
+            break;
+        }
+        let val = &buf[off..off + attr_len];
+        // 0x0020 = XOR-MAPPED-ADDRESS, 0x0001 = MAPPED-ADDRESS, IPv6 family = 0x02, len = 20
+        if (attr_type == 0x0020 || attr_type == 0x0001) && val.len() >= 20 && val[1] == 0x02 {
+            let mut port = u16::from_be_bytes([val[2], val[3]]);
+            let mut ip_bytes = [0u8; 16];
+            ip_bytes.copy_from_slice(&val[4..20]);
+            if attr_type == 0x0020 {
+                port ^= (STUN_MAGIC_COOKIE >> 16) as u16;
+                let mask = &buf[4..20];
+                for (b, m) in ip_bytes.iter_mut().zip(mask.iter()) {
+                    *b ^= *m;
+                }
+                return Some(std::net::SocketAddrV6::new(Ipv6Addr::from(ip_bytes), port, 0, 0));
+            }
+            fallback_mapped = Some(std::net::SocketAddrV6::new(Ipv6Addr::from(ip_bytes), port, 0, 0));
+        }
+        off += (attr_len + 3) & !3;
+    }
+    fallback_mapped
+}
+
+fn probe_stun_ipv6_fallback() -> Option<std::net::SocketAddrV6> {
+    use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+    let sock = UdpSocket::bind("[::]:0").ok()?;
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(1200)));
+    let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+    for (idx, (host, port)) in STUN_IPV6_SERVERS.iter().enumerate() {
+        let Ok(addrs) = (*host, *port).to_socket_addrs() else {
+            continue;
+        };
+        let Some(target) = addrs.into_iter().find(|a| matches!(a, SocketAddr::V6(_))) else {
+            continue;
+        };
+        let mut tx_id = [0u8; 12];
+        tx_id[0] = b'R';
+        tx_id[1] = b'C';
+        tx_id[2] = idx as u8;
+        let nanos = Instant::now().elapsed().subsec_nanos().to_be_bytes();
+        tx_id[8..12].copy_from_slice(&nanos);
+        let req = build_stun_binding_request(tx_id);
+        if sock.send_to(&req, target).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 512];
+        if let Ok((n, _)) = sock.recv_from(&mut buf)
+            && let Some(mapped) = parse_stun_mapped_v6(&buf[..n], &tx_id)
+        {
+            return Some(mapped);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Report synthesis
 // ---------------------------------------------------------------------------
 
@@ -1731,9 +1832,11 @@ fn build_report(
     let has_working_own_relay = own_probes.iter().any(OwnRelayProbe::is_working);
     let has_working_pub_relay = pub_https_best.is_some() || pub_qad_best.is_some();
     let udp_v4 = net_report.is_some_and(|r| r.udp_v4);
-    let udp_v6 = net_report.is_some_and(|r| r.udp_v6);
+    let iroh_udp_v6 = net_report.is_some_and(|r| r.udp_v6);
+    let stun_v6_used = !iroh_udp_v6 && local.stun_fallback_v6.is_some();
+    let udp_v6 = iroh_udp_v6 || stun_v6_used;
     let global_v4 = net_report.and_then(|r| r.global_v4);
-    let global_v6 = net_report.and_then(|r| r.global_v6);
+    let global_v6 = net_report.and_then(|r| r.global_v6).or(local.stun_fallback_v6);
     let mapping_varies_v4 = net_report.and_then(|r| r.mapping_varies_by_dest_ipv4);
     let mapping_varies_v6 = net_report.and_then(|r| r.mapping_varies_by_dest_ipv6);
     let has_public_v4 = global_v4.is_some_and(|g| {
@@ -2519,14 +2622,28 @@ fn build_report(
             title: tr("IPv6 可穿透（NAT66）", "IPv6 reachable (NAT66)").into(),
             detail: global_v6
                 .map(|g| {
-                    if is_en() {
+                    if stun_v6_used {
+                        if is_en() {
+                            format!("Mapped IPv6: {g} (verified via domestic STUN — router uses NAT66; overseas relay UDP limited)")
+                        } else {
+                            format!("外网 IPv6：{g}（国内 STUN 验证可达，路由器开启了 NAT66；海外公共节点 UDP 受限）")
+                        }
+                    } else if is_en() {
                         format!("Mapped IPv6: {g} (differs from local address — router uses NAT66)")
                     } else {
                         format!("外网 IPv6：{g}（与本机地址不同，路由器开启了 NAT66）")
                     }
                 })
                 .unwrap_or_default(),
-            guidance: String::new(),
+            guidance: if stun_v6_used {
+                tr(
+                    "国内 IPv6 UDP 畅通，但海外公共节点 UDP 探测未收到回包。若校外连 NAT66 无法自动打孔，建议在路由器关闭 NAT66 改用原生 IPv6 透传，或配置支持 IPv6 的国内自建中转。",
+                    "Domestic IPv6 UDP works, while overseas public relay UDP probes timed out. For cross-network NAT66 hole-punching, enable native IPv6 passthrough on the router or add a domestic IPv6 relay.",
+                )
+                .into()
+            } else {
+                String::new()
+            },
             actions: Vec::new(),
         });
     } else if udp_v6 {
@@ -2535,7 +2652,19 @@ fn build_report(
             level: Level::Ok,
             title: tr("IPv6 可直连", "IPv6 direct connectivity ready").into(),
             detail: global_v6
-                .map(|g| if is_en() { format!("Public IPv6: {g}") } else { format!("公网 IPv6：{g}") })
+                .map(|g| {
+                    if stun_v6_used {
+                        if is_en() {
+                            format!("Public IPv6: {g} (verified via domestic STUN; overseas relay UDP limited)")
+                        } else {
+                            format!("公网 IPv6：{g}（国内 STUN 验证可达；海外公共节点 UDP 受限）")
+                        }
+                    } else if is_en() {
+                        format!("Public IPv6: {g}")
+                    } else {
+                        format!("公网 IPv6：{g}")
+                    }
+                })
                 .unwrap_or_default(),
             guidance: String::new(),
             actions: Vec::new(),
@@ -2591,6 +2720,27 @@ fn build_report(
                 actions: Vec::new(),
             });
         }
+    } else if let Some(ula_v6) = local.nat66_ula_v6 {
+        items.push(CheckItem {
+            id: "ipv6",
+            level: Level::Warn,
+            title: tr(
+                "本机有 NAT66 IPv6（ULA），但外网 IPv6 UDP 不通",
+                "NAT66 IPv6 (ULA) present, but external IPv6 UDP failed",
+            )
+            .into(),
+            detail: if is_en() {
+                format!("Local NAT66 ULA: {ula_v6} — no UDP reply received over IPv6")
+            } else {
+                format!("本机 NAT66 内网地址：{ula_v6}，但外网 IPv6 UDP 探测未收到回包")
+            },
+            guidance: tr(
+                "请检查路由器 NAT66 / IPv6 防火墙设置，或在路由器开启原生 IPv6 透传/中继。IPv4 直连不受此检测结果影响。",
+                "Check your router's NAT66 / IPv6 firewall settings, or switch to native IPv6 passthrough. IPv4 direct connections are unaffected.",
+            )
+            .into(),
+            actions: Vec::new(),
+        });
     } else if cfg!(unix) && phys_missing_v6_binding {
         items.push(CheckItem {
             id: "ipv6",
@@ -3314,7 +3464,8 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
-            has_nat66_ula_v6: false,
+            nat66_ula_v6: None,
+            stun_fallback_v6: None,
             virtual_lans: vec![],
             tun_adapter_name: None,
             split_tun_adapter_name: None,
@@ -3463,7 +3614,8 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
-            has_nat66_ula_v6: false,
+            nat66_ula_v6: None,
+            stun_fallback_v6: None,
             virtual_lans: vec![],
             tun_adapter_name: Some("Meta (Wintun Userspace Tunnel)".into()),
             split_tun_adapter_name: None,
@@ -3569,7 +3721,8 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![v6],
-            has_nat66_ula_v6: false,
+            nat66_ula_v6: None,
+            stun_fallback_v6: None,
             virtual_lans: vec![],
             tun_adapter_name: None,
             split_tun_adapter_name: None,
@@ -3631,7 +3784,8 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![local_v6],
-            has_nat66_ula_v6: false,
+            nat66_ula_v6: None,
+            stun_fallback_v6: None,
             virtual_lans: vec![],
             tun_adapter_name: None,
             split_tun_adapter_name: None,
@@ -3773,7 +3927,8 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
-            has_nat66_ula_v6: false,
+            nat66_ula_v6: None,
+            stun_fallback_v6: None,
             virtual_lans: vec!["EasyTier".into()],
             tun_adapter_name: None,
             split_tun_adapter_name: Some("Meta (Wintun)".into()),
@@ -3846,7 +4001,8 @@ mod tests {
             primary_physical: Some(low_mtu_adapter),
             all_local_v4: vec![Ipv4Addr::new(100, 64, 12, 34)],
             all_global_v6: vec![],
-            has_nat66_ula_v6: false,
+            nat66_ula_v6: None,
+            stun_fallback_v6: None,
             virtual_lans: vec![],
             tun_adapter_name: Some("Clash Meta (Wintun)".into()),
             split_tun_adapter_name: None,
@@ -3916,7 +4072,8 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
-            has_nat66_ula_v6: false,
+            nat66_ula_v6: None,
+            stun_fallback_v6: None,
             virtual_lans: vec![],
             tun_adapter_name: Some("Meta (Wintun)".into()),
             split_tun_adapter_name: None,
@@ -4011,5 +4168,32 @@ mod tests {
             plan_inbound_block_cleanup(true, None, &non_targets),
             InboundBlockCleanupAction::DisableRule,
         );
+    }
+
+    #[test]
+    fn parse_stun_mapped_v6_decodes_xor_mapped_address() {
+        let tx_id = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let want_ip: Ipv6Addr = "2001:da8:208:38::42".parse().unwrap();
+        let want_port: u16 = 54321;
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x0101u16.to_be_bytes());
+        resp.extend_from_slice(&24u16.to_be_bytes());
+        resp.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        resp.extend_from_slice(&tx_id);
+        resp.extend_from_slice(&0x0020u16.to_be_bytes()); // XOR-MAPPED-ADDRESS
+        resp.extend_from_slice(&20u16.to_be_bytes());
+        resp.push(0);
+        resp.push(0x02); // IPv6
+        let xport = want_port ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+        resp.extend_from_slice(&xport.to_be_bytes());
+        let mut mask = [0u8; 16];
+        mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        mask[4..16].copy_from_slice(&tx_id);
+        for (b, m) in want_ip.octets().iter().zip(mask.iter()) {
+            resp.push(b ^ m);
+        }
+        let parsed = parse_stun_mapped_v6(&resp, &tx_id).expect("valid STUN IPv6 response");
+        assert_eq!(*parsed.ip(), want_ip);
+        assert_eq!(parsed.port(), want_port);
     }
 }
