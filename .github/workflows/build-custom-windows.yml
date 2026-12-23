@@ -1,0 +1,55 @@
+name: Build Custom Windows (NAT66 + Physical Privacy)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test identity, net, and stream crates
+        run: cargo test --locked -p rc-ident -p rc-net -p rc-stream
+
+      - name: Test Windows privacy, net, quality, and virtual display
+        shell: pwsh
+        run: |
+          function Invoke-RequiredTests($filter) {
+            cargo test --locked -p remote-control --bin remote-control $filter | Tee-Object -Variable result
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not ($result -match '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;')) {
+              throw "Expected passing tests for filter '$filter'"
+            }
+          }
+          Invoke-RequiredTests net::tests
+          Invoke-RequiredTests quality::tests
+          Invoke-RequiredTests issue11_
+          Invoke-RequiredTests privacy::tests
+          Invoke-RequiredTests pending_overlay_tests::
+          Invoke-RequiredTests display_matrix_tests::
+          Invoke-RequiredTests vdisplay::tests
+
+      - name: Build remote-control.exe
+        env:
+          RC_BUILD_VERSION: 1.5.0-ustb.1
+        run: cargo build --release --locked -p remote-control
+
+      - name: Upload remote-control.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: remote-control-windows-x86_64
+          path: target/release/remote-control.exe
+          retention-days: 14
+          if-no-files-found: error
