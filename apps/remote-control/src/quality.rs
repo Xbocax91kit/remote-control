@@ -374,6 +374,8 @@ pub struct VdisplayPref {
     pub swap_ctrl_cmd: Option<bool>,
 }
 
+const DEFAULT_PRIVACY_OVERLAY: bool = !cfg!(windows);
+
 impl Default for VdisplayPref {
     fn default() -> Self {
         Self {
@@ -385,7 +387,7 @@ impl Default for VdisplayPref {
             custom_hz: crate::vdisplay::DEFAULT_HZ,
             auto_privacy: false,
             lock_on_disconnect: false,
-            privacy_overlay: true,
+            privacy_overlay: DEFAULT_PRIVACY_OVERLAY,
             remember_vdisplays: false,
             remembered_vdisplays: Vec::new(),
             monitor_dpi: BTreeMap::new(),
@@ -521,7 +523,7 @@ fn parse_vdisp_pref_line(line: &str) -> Option<(&str, VdisplayPref)> {
             remembered_vdisplays: f.get(10).map(|s| parse_remembered_vdisplays(s)).unwrap_or_default(),
             monitor_dpi: f.get(11).and_then(|s| serde_json::from_str(s).ok()).unwrap_or_default(),
             remember_monitor_dpi: f.get(12).is_some_and(|s| *s == "1"),
-            privacy_overlay: f.get(13).is_none_or(|s| *s != "0"),
+            privacy_overlay: f.get(13).filter(|s| !s.is_empty()).map_or(DEFAULT_PRIVACY_OVERLAY, |s| *s != "0"),
             invert_scroll: f.get(14) == Some(&"1"),
             swap_ctrl_cmd: match f.get(15) { Some(&"1") => Some(true), Some(&"0") => Some(false), _ => None },
         },
@@ -862,7 +864,7 @@ impl QualitySession {
     }
 
     pub fn privacy_overlay(&self) -> bool {
-        self.with_display_pref(|p| p.privacy_overlay).unwrap_or(true)
+        self.with_display_pref(|p| p.privacy_overlay).unwrap_or(DEFAULT_PRIVACY_OVERLAY)
     }
 
     pub fn set_privacy_overlay(&self, on: bool) {
@@ -1098,6 +1100,17 @@ mod tests {
             assert_eq!(line, format!("{legacy}\t1\t{column}"));
             assert_eq!(parse_vdisp_pref_line(&line).unwrap().1, pref);
         }
+    }
+
+    #[test]
+    fn windows_defaults_privacy_overlay_off_while_preserving_explicit_choice() {
+        assert_eq!(VdisplayPref::default().privacy_overlay, !cfg!(windows));
+        let pre_v15 = parse_vdisp_pref_line("peer	disp1	1	0	1920	1080	60	1	0").unwrap().1;
+        assert_eq!(pre_v15.privacy_overlay, !cfg!(windows));
+        let explicit_on = parse_vdisp_pref_line("peer		0	1	1920	1080	60	0	0	0		{}	0	1").unwrap().1;
+        assert!(explicit_on.privacy_overlay);
+        let explicit_off = parse_vdisp_pref_line("peer		0	1	1920	1080	60	0	0	0		{}	0	0").unwrap().1;
+        assert!(!explicit_off.privacy_overlay);
     }
 
     #[test]

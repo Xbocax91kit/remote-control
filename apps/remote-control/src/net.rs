@@ -163,10 +163,28 @@ async fn bind(mut b: iroh::endpoint::Builder, map: Option<RelayMap>, ip: bool) -
 #[cfg(all(test, windows))]
 pub(crate) const POOLED_CLI_TEST_CHILD: &str = "RC_TEST_ISOLATED_POOLED_CLI";
 
+fn ensure_classifiers() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        rc_net::select::set_egress_classifier(egress_kind);
+        rc_net::net::set_ipv6_detour_classifier(classify_ipv6_detour_src);
+    });
+}
+
+pub fn ipv6_detour() -> Option<std::net::Ipv6Addr> {
+    ensure_classifiers();
+    rc_net::net::ipv6_detour()
+}
+
+pub async fn ipv6_detour_async() -> Option<std::net::Ipv6Addr> {
+    ensure_classifiers();
+    rc_net::net::ipv6_detour_async().await
+}
+
 async fn builder(
     secret: SecretKey, transport: QuicTransportConfig, ca: iroh_relay::tls::CaTlsConfig, prefer: rc_net::select::Prefer,
 ) -> iroh::endpoint::Builder {
-    rc_net::select::set_egress_classifier(egress_kind);
+    ensure_classifiers();
     let b = Endpoint::builder(presets::Minimal)
         .secret_key(secret)
         .alpns(node_protocols())
@@ -452,7 +470,6 @@ struct EgressIface {
     is_virtual: bool,
     #[cfg(any(test, not(windows)))]
     ipv4: Vec<(std::net::Ipv4Addr, u8)>,
-    #[cfg(any(test, not(windows)))]
     ipv6: Vec<(std::net::Ipv6Addr, u8)>,
 }
 
@@ -476,6 +493,7 @@ const EGRESS_RESULT_CAP: usize = 128;
 pub fn invalidate_egress_cache() {
     *IFACE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     EGRESS_RESULT_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    rc_net::net::invalidate_ipv6_detour_cache();
 }
 
 fn iface_snapshot() -> Arc<IfaceSnapshot> {
@@ -492,9 +510,14 @@ fn iface_snapshot() -> Arc<IfaceSnapshot> {
     let mut ifaces = Vec::new();
     let mut own_v6_prefixes = Vec::new();
     for i in interfaces.into_iter().filter(|i| i.is_up() && !i.is_loopback()) {
-        for n in &i.ipv6 {
-            let addr = n.addr();
-            let len = n.prefix_len();
+        let ipv6: Vec<(std::net::Ipv6Addr, u8)> = i
+            .ipv6
+            .iter()
+            .zip(i.ipv6_addr_flags.iter().map(Some).chain(std::iter::repeat(None)))
+            .filter(|(_, f)| f.is_none_or(|fl| !fl.deprecated && !fl.tentative))
+            .map(|(n, _)| (n.addr(), n.prefix_len()))
+            .collect();
+        for &(addr, len) in &ipv6 {
             if is_public_v6(&addr) && (48..=64).contains(&len) {
                 own_v6_prefixes.push((addr, len));
             }
@@ -520,14 +543,11 @@ fn iface_snapshot() -> Arc<IfaceSnapshot> {
             || crate::discovery::is_overlay_or_tun_with_tunnel(&label, is_tunnel_type);
         #[cfg(any(test, not(windows)))]
         let ipv4 = i.ipv4.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
-        #[cfg(any(test, not(windows)))]
-        let ipv6 = i.ipv6.into_iter().map(|n| (n.addr(), n.prefix_len())).collect();
         ifaces.push(EgressIface {
             index: i.index,
             is_virtual,
             #[cfg(any(test, not(windows)))]
             ipv4,
-            #[cfg(any(test, not(windows)))]
             ipv6,
         });
     }
@@ -538,6 +558,27 @@ fn iface_snapshot() -> Arc<IfaceSnapshot> {
     });
     *guard = Some(Arc::clone(&snap));
     snap
+}
+
+fn is_detour_ula_in_ifaces(src: std::net::Ipv6Addr, ifaces: &[EgressIface]) -> bool {
+    // 1. Any virtual/TUN/VPN/overlay adapter owning `src` -> genuine TUN hijack detour.
+    if ifaces.iter().any(|i| i.is_virtual && i.ipv6.iter().any(|(a, _)| *a == src)) {
+        return true;
+    }
+    // 2. Must belong to at least one active physical adapter; otherwise fail closed.
+    if !ifaces.iter().any(|i| !i.is_virtual && i.ipv6.iter().any(|(a, _)| *a == src)) {
+        return true;
+    }
+    // 3. Physical ULA while ANY active physical adapter also holds valid 2000::/3 public IPv6
+    //    -> asymmetric side-router detour. Physical ULA with NO physical 2000::/3 anywhere
+    //    -> pure NAT66 router (e.g. OpenWrt/GL.iNet NAT6); allow IPv6 QAD & hole-punching!
+    ifaces
+        .iter()
+        .any(|i| !i.is_virtual && i.ipv6.iter().any(|(a, _)| is_public_v6(a)))
+}
+
+fn classify_ipv6_detour_src(src: std::net::Ipv6Addr) -> bool {
+    is_detour_ula_in_ifaces(src, &iface_snapshot().ifaces)
 }
 
 /// Pure route-table verdict given the OS kernel's chosen egress interface index
@@ -850,6 +891,55 @@ mod tests {
         assert_eq!(
             classify_egress("fe80::10".parse().unwrap(), "fe80::50".parse().unwrap(), 66, &ifaces),
             EgressKind::VirtualOverlay
+        );
+    }
+
+    #[test]
+    fn ipv6_detour_ula_classifier_allows_pure_nat66_even_with_tailscale_and_blocks_tun_or_side_router() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let v6 = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+
+        let pure_nat66 = vec![
+            EgressIface {
+                index: 10,
+                is_virtual: false,
+                ipv4: vec![(Ipv4Addr::new(192, 168, 8, 123), 24)],
+                ipv6: vec![(v6("fd0d:ade0:750f::123"), 64), (v6("fe80::123"), 64)],
+            },
+            EgressIface {
+                index: 20,
+                is_virtual: true,
+                ipv4: vec![(Ipv4Addr::new(100, 64, 0, 5), 32)],
+                ipv6: vec![(v6("fd7a:115c:a1e0::5"), 128)],
+            },
+            EgressIface {
+                index: 30,
+                is_virtual: true,
+                ipv4: vec![(Ipv4Addr::new(198, 18, 0, 1), 16)],
+                ipv6: vec![(v6("fdfe:dcba:9876::1"), 128)],
+            },
+        ];
+        assert!(!is_detour_ula_in_ifaces(v6("fd0d:ade0:750f::123"), &pure_nat66));
+        assert_eq!(
+            classify_ipv6_detour_with(v6("fd0d:ade0:750f::123"), |u| is_detour_ula_in_ifaces(u, &pure_nat66)),
+            None
+        );
+        assert!(is_detour_ula_in_ifaces(v6("fd7a:115c:a1e0::5"), &pure_nat66));
+        assert!(is_detour_ula_in_ifaces(v6("fdfe:dcba:9876::1"), &pure_nat66));
+        assert!(is_detour_ula_in_ifaces(v6("fd99::1"), &pure_nat66));
+
+        let side_router = vec![
+            EgressIface {
+                index: 10,
+                is_virtual: false,
+                ipv4: vec![(Ipv4Addr::new(192, 168, 1, 10), 24)],
+                ipv6: vec![(v6("fd00::10"), 64), (v6("240e:3b4:1::10"), 64)],
+            },
+        ];
+        assert!(is_detour_ula_in_ifaces(v6("fd00::10"), &side_router));
+        assert_eq!(
+            classify_ipv6_detour_with(v6("fd00::10"), |u| is_detour_ula_in_ifaces(u, &side_router)),
+            Some(v6("fd00::10"))
         );
     }
 

@@ -1003,8 +1003,9 @@ async fn stream(
     // rule 5 (create popup) or rule 6 (remote install prompt) applies if no display exists.
     let lock_keys = if !read_only && hello.caps & crate::proto::CAN_LOCK_KEYS != 0 { Injector::lock_keys_supported() } else { 0 };
     if lock_keys != 0 { let _ = wtx.send(Msg::LockKeysReady { supported: lock_keys }); }
-    if let Some(state) = init_driver_state { let _ = wtx.send(driver_status_msg(state)); }
-    else if let Some(vd) = vdisplay.clone() {
+    if init_driver_state == Some(DriverState::Installed) || vdisplay.is_none() {
+        if let Some(state) = init_driver_state { let _ = wtx.send(driver_status_msg(state)); }
+    } else if let Some(vd) = vdisplay.clone() {
         let wtx = wtx.clone();
         tokio::task::spawn_blocking(move || { let _ = wtx.send(driver_status_msg(vd.driver_state(true))); });
     }
@@ -2071,6 +2072,7 @@ async fn display_op_worker(
                                     if has_target {
                                         sh.target_window.store(0, Ordering::Release);
                                         sh.monitors.protect(target_id, true);
+                                        let _ = wtx.send(driver_status_msg(DriverState::Installed));
                                     }
                                     sh.output.resume();
                                     let _ = wtx.send(Msg::PrivacyScreenState { on: true, error: outcome.notice, allowed: allow_privacy, physical: has_target });
