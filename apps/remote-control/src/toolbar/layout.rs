@@ -84,13 +84,9 @@ pub(super) fn tip(part: Part, look: &Look) -> Option<String> {
     })
 }
 
-/// Compact badge text in full-screen when healthy (e.g. "3 ms" instead of "局域网直连 · 3 ms").
+/// Badge text shown in both windowed and full-screen toolbars (keeps connection type visible).
 pub(super) fn badge_text(look: &Look) -> &str {
-    if look.full && look.tone == Tone::Good && !look.hold {
-        look.badge.rsplit_once(" · ").map_or(look.badge.as_str(), |(_, tail)| tail)
-    } else {
-        &look.badge
-    }
+    &look.badge
 }
 
 /// Reserves at least 3-digit latency width ("888 ms") so the top bar does not

@@ -314,6 +314,39 @@ pub fn path_label(kind: PathKind) -> &'static str {
     }
 }
 
+/// Human-readable connection type label including IPv4/IPv6/LAN distinction.
+pub fn path_type_label(kind: PathKind, addr: &str, english: bool) -> &'static str {
+    let tr = |zh, en| if english { en } else { zh };
+    match kind {
+        PathKind::None => tr("无通路", "No path"),
+        PathKind::Relay => tr("中转", "Relay"),
+        PathKind::Public => tr("公共节点", "Public relay"),
+        PathKind::Direct => {
+            if addr.is_empty() {
+                return tr("直连", "Direct");
+            }
+            let is_v6 = addr.contains('[');
+            if addr.starts_with("虚拟局域网 ") || addr.starts_with("Virtual LAN ") {
+                if is_v6 {
+                    tr("虚拟局域网 IPv6", "Virtual LAN IPv6")
+                } else {
+                    tr("虚拟局域网 IPv4", "Virtual LAN IPv4")
+                }
+            } else if addr.starts_with("局域网 ") || addr.starts_with("LAN ") {
+                if is_v6 {
+                    tr("局域网 IPv6", "LAN IPv6")
+                } else {
+                    tr("局域网 IPv4", "LAN IPv4")
+                }
+            } else if is_v6 {
+                tr("IPv6 直连", "Direct IPv6")
+            } else {
+                tr("IPv4 直连", "Direct IPv4")
+            }
+        }
+    }
+}
+
 /// Kind, address and round trip in ms of the path used for sending.
 pub fn selected_path(conn: &Connection) -> (PathKind, String, f64) {
     for p in conn.paths().iter() {
@@ -1187,5 +1220,18 @@ mod tests {
         );
         assert_eq!((bw, kind), (None, PathKind::Direct));
         assert!((rtt - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn path_type_label_distinguishes_ipv6_ipv4_lan_and_relay() {
+        assert_eq!(path_type_label(PathKind::Direct, "[2001:db8::1]:443", false), "IPv6 直连");
+        assert_eq!(path_type_label(PathKind::Direct, "203.0.113.10:443", false), "IPv4 直连");
+        assert_eq!(path_type_label(PathKind::Direct, "局域网 [fe80::1]:443", false), "局域网 IPv6");
+        assert_eq!(path_type_label(PathKind::Direct, "局域网 192.168.1.5:443", false), "局域网 IPv4");
+        assert_eq!(path_type_label(PathKind::Direct, "虚拟局域网 100.64.0.2:443", false), "虚拟局域网 IPv4");
+        assert_eq!(path_type_label(PathKind::Direct, "", false), "直连");
+        assert_eq!(path_type_label(PathKind::Relay, "https://relay.example", false), "中转");
+        assert_eq!(path_type_label(PathKind::Direct, "[2001:db8::1]:443", true), "Direct IPv6");
+        assert_eq!(path_type_label(PathKind::Direct, "203.0.113.10:443", true), "Direct IPv4");
     }
 }

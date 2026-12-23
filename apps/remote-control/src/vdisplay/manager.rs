@@ -13,7 +13,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use windows::{
     Win32::{
         Devices::Display::{
-            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS,
+            DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO, QDC_ALL_PATHS,
+            QDC_ONLY_ACTIVE_PATHS,
             QDC_VIRTUAL_MODE_AWARE, SDC_ALLOW_CHANGES, SDC_APPLY,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG,
         },
@@ -25,7 +27,8 @@ use windows::{
 
 use super::{
     config::{
-        DesiredSpec, DisplayKind, DisplaySource, DriverState, MAX_VIRTUAL_DISPLAYS, ObservedMode,
+        DEFAULT_HZ, DesiredSpec, DisplayKind, DisplaySource, DriverState, MAX_VIRTUAL_DISPLAYS,
+        ObservedMode,
         PersistentConfig, RestoreOutcome, SavedPersistentDisplay, TEMP_GRACE_DURATION,
         VdisplayCapabilities, VirtualDisplayInfo, VirtualSpec, derive_persistent_guid,
         derive_privacy_guid, derive_remote_guid, guid_to_string, validate_spec,
@@ -1469,6 +1472,67 @@ impl VirtualDisplayManager {
         (!phys.is_empty()).then_some(PhysicalSnapshot { paths: phys, modes })
     }
 
+    /// Reads the active primary physical monitor's resolution, refresh rate, and Windows DPI
+    /// scaling so enabling physical privacy does not alter the user's display layout or scale.
+    fn physical_primary_spec(&self, snapshot: Option<&PhysicalSnapshot>) -> Option<DesiredSpec> {
+        let snap = snapshot?;
+        let primary_path = snap
+            .paths
+            .iter()
+            .find(|p| {
+                let idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx } as usize;
+                snap.modes.get(idx).is_some_and(|m| {
+                    m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                        && unsafe { m.Anonymous.sourceMode.position.x == 0 && m.Anonymous.sourceMode.position.y == 0 }
+                })
+            })
+            .or_else(|| snap.paths.first())?;
+
+        let (mut width, mut height, mut hz) = (0u16, 0u16, 0u16);
+        if let Some(dev_name) = self.inner.hw.source_device_name(primary_path).filter(|n| !n.is_empty())
+            && let Some(mode) = self.inner.hw.query_mode(&dev_name)
+        {
+            width = mode.width as u16;
+            height = mode.height as u16;
+            hz = crate::monitors::normalize_refresh_hz(mode.hz);
+        }
+        if width == 0 || height == 0 {
+            let s_idx = unsafe { primary_path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            if let Some(sm) = snap.modes.get(s_idx)
+                && sm.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+            {
+                unsafe {
+                    width = sm.Anonymous.sourceMode.width as u16;
+                    height = sm.Anonymous.sourceMode.height as u16;
+                }
+            }
+        }
+        if hz == 0 {
+            let t_idx = unsafe { primary_path.targetInfo.Anonymous.modeInfoIdx } as usize;
+            if let Some(tm) = snap.modes.get(t_idx)
+                && tm.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+            {
+                unsafe {
+                    let v = tm.Anonymous.targetMode.targetVideoSignalInfo.vSyncFreq;
+                    if v.Denominator > 0 && v.Numerator > 0 {
+                        let raw_hz = ((v.Numerator as f64) / (v.Denominator as f64)).round() as u32;
+                        hz = crate::monitors::normalize_refresh_hz(raw_hz);
+                    }
+                }
+            }
+        }
+        if hz == 0 {
+            hz = DEFAULT_HZ;
+        }
+        let (width, height, hz) = validate_spec(width, height, hz).ok()?;
+        let dpi_percent = self
+            .inner
+            .hw
+            .query_dpi(primary_path.sourceInfo.adapterId, primary_path.sourceInfo.id)
+            .unwrap_or(0);
+        Some(DesiredSpec { width, height, hz, dpi_percent })
+    }
+
     pub fn set_physical_privacy(
         &self,
         on: bool,
@@ -1560,12 +1624,15 @@ impl VirtualDisplayManager {
                 }
             }
             if next.virtuals.is_empty() {
+                let privacy_spec = self
+                    .physical_primary_spec(next.physical_snapshot.as_ref())
+                    .unwrap_or(spec);
                 let guid = derive_privacy_guid(&self.inner.host_id);
                 next.virtuals.push(VirtualSpec {
                     slot: 0,
                     id: guid_to_string(&guid),
                     guid,
-                    mode: spec,
+                    mode: privacy_spec,
                     kind: DisplayKind::Auto,
                     source: DisplaySource::Remote {
                         peer_id: peer_id.into(),

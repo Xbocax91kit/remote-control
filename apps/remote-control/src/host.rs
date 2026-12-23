@@ -2119,6 +2119,7 @@ async fn display_op_worker(
                         }
                     }
                 } else {
+                    let was_physical = privacy.is_physical_active();
                     let state = sh.clone();
                     let res = tokio::task::spawn_blocking(move || {
                         state.monitors.restore_privacy(|| p.disable_from_peer(&cid, false))
@@ -2126,9 +2127,29 @@ async fn display_op_worker(
                     match res {
                         Ok(Ok(())) => {
                             sh.target_window.store(0, Ordering::Release);
+                            #[cfg(windows)]
+                            let refresh_msg = if was_physical {
+                                let state = sh.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let deadline = Instant::now() + Duration::from_millis(3500);
+                                    while Instant::now() < deadline {
+                                        let list = crate::monitors::probe(&state.monitors);
+                                        if list.iter().any(|m| !m.is_virtual) {
+                                            std::thread::sleep(Duration::from_millis(180));
+                                            break;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(120));
+                                    }
+                                    crate::monitors::refresh_after_change(&state.monitors)
+                                }).await.unwrap_or_else(|_| crate::monitors::refresh_after_change(&sh.monitors))
+                            } else {
+                                crate::monitors::refresh_after_change(&sh.monitors)
+                            };
+                            #[cfg(not(windows))]
+                            let refresh_msg = crate::monitors::refresh_after_change(&sh.monitors);
+                            let _ = wtx.send(refresh_msg);
                             sh.output.resume();
                             let _ = wtx.send(Msg::PrivacyScreenState { on: false, error: String::new(), allowed: allow_privacy, physical: false });
-                            let _ = wtx.send(crate::monitors::refresh_after_change(&sh.monitors));
                         }
                         Ok(Err(e)) => {
                             let _ = wtx.send(Msg::PrivacyScreenState {

@@ -223,16 +223,42 @@ fn stats_panel(
     first_frame: Option<FirstFrameMetrics>,
     degrade_hint: Option<&str>,
 ) -> StatsPanel {
+    stats_panel_with_addr(
+        english,
+        paused,
+        stream,
+        (fps, mbps, skipped),
+        (path, "", path_rtt),
+        [host_ms, net_ms, local_ms],
+        input_ms,
+        first_frame,
+        degrade_hint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stats_panel_with_addr(
+    english: bool,
+    paused: bool,
+    stream: Option<(u32, u32)>,
+    (fps, mbps, skipped): (u64, f64, f64),
+    (path, path_addr, path_rtt): (net::PathKind, &str, f64),
+    [host_ms, net_ms, local_ms]: [f64; 3],
+    input_ms: f64,
+    first_frame: Option<FirstFrameMetrics>,
+    degrade_hint: Option<&str>,
+) -> StatsPanel {
     use net::PathKind;
     use toolbar::Tone;
 
     let tr = |zh, en| if english { en } else { zh };
-    let (path_ui, tone) = match path {
-        PathKind::None => (tr("无通路", "No path"), Tone::Bad),
-        PathKind::Direct => (tr("直连", "Direct"), Tone::Good),
-        PathKind::Relay => (tr("中转", "Relay"), Tone::Fair),
-        PathKind::Public => (tr("公共节点", "Public relay"), Tone::Bad),
+    let tone = match path {
+        PathKind::None => Tone::Bad,
+        PathKind::Direct => Tone::Good,
+        PathKind::Relay => Tone::Fair,
+        PathKind::Public => Tone::Bad,
     };
+    let path_ui = net::path_type_label(path, path_addr, english);
     let rtt = (path != PathKind::None && path_rtt.is_finite()).then(|| {
         if path_rtt > 0.0 && path_rtt < 1.0 {
             "<1 ms".to_string()
@@ -309,6 +335,25 @@ pub(super) async fn stats_loop(
     let mut last_tick = Instant::now();
     let mut degrade_hint: Option<String> = None;
     let mut degrade_hint_checked: Option<Instant> = None;
+    // Push initial connection type immediately on connect instead of waiting 1s for the first tick.
+    {
+        let conn = sh.active_conn.lock().unwrap().clone();
+        let (path, path_addr, path_rtt) = net::selected_path(&conn);
+        let paused = sh.paused.load(Ordering::Relaxed);
+        let first_frame = *sh.startup.first_frame.lock().unwrap();
+        let StatsPanel { tone, badge, rows } = stats_panel_with_addr(
+            is_en(),
+            paused,
+            None,
+            (0, 0.0, 0.0),
+            (path, &path_addr, path_rtt),
+            [f64::NAN, f64::NAN, f64::NAN],
+            f64::NAN,
+            first_frame,
+            None,
+        );
+        toolbar::update(tone, badge, rows, paused);
+    }
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.tick().await;
     for t in 1u64.. {
@@ -409,12 +454,12 @@ pub(super) async fn stats_loop(
         } else {
             None
         };
-        let StatsPanel { tone, badge, rows } = stats_panel(
+        let StatsPanel { tone, badge, rows } = stats_panel_with_addr(
             is_en(),
             paused,
             stream,
             (r.presented, mbps, skipped),
-            (path, path_rtt),
+            (path, &last_path, path_rtt),
             [host_ms, net_ms, local_ms],
             in50,
             first_frame,

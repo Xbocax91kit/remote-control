@@ -821,7 +821,7 @@ fn fullscreen_badge_text_compacts_when_healthy() {
     let mut look = test_look();
     assert_eq!(badge_text(&look), "局域网直连 · 3 ms");
     look.full = true;
-    assert_eq!(badge_text(&look), "3 ms");
+    assert_eq!(badge_text(&look), "局域网直连 · 3 ms");
     look.tone = Tone::Fair;
     assert_eq!(badge_text(&look), "局域网直连 · 3 ms");
 }

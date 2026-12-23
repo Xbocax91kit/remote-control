@@ -564,6 +564,7 @@ struct LocalEnv {
     primary_physical: Option<AdapterSummary>,
     all_local_v4: Vec<Ipv4Addr>,
     all_global_v6: Vec<Ipv6Addr>,
+    has_nat66_ula_v6: bool,
     virtual_lans: Vec<String>,
     tun_adapter_name: Option<String>,
     /// Set when international traffic (1.1.1.1) routes via TUN while domestic traffic (223.5.5.5)
@@ -603,7 +604,7 @@ pub async fn diagnose(input: DoctorInput) -> DoctorReport {
             rc_relay::tls::ca(),
             RelayDiagnoseConfig {
                 en: is_en(),
-                local_has_v6: !local.all_global_v6.is_empty(),
+                local_has_v6: !local.all_global_v6.is_empty() || local.has_nat66_ula_v6,
                 v6_detoured: local.ipv6_detour.is_some(),
                 include_port_in_labels: true,
                 short_public_names: false,
@@ -706,6 +707,7 @@ fn inspect_local_env() -> LocalEnv {
     let mut physical_candidates: Vec<AdapterSummary> = Vec::new();
     let mut all_local_v4: Vec<Ipv4Addr> = Vec::new();
     let mut all_global_v6: Vec<Ipv6Addr> = Vec::new();
+    let mut has_nat66_ula_v6 = false;
     let mut virtual_lans: Vec<String> = Vec::new();
     let mut ipv6_detour_tun: Option<String> = None;
 
@@ -766,6 +768,26 @@ fn inspect_local_env() -> LocalEnv {
         if !is_vm {
             all_local_v4.extend(ipv4s.iter().copied());
             all_global_v6.extend(global_v6s.iter().copied());
+            if !is_tun && !is_vlan && ipv6_detour.is_none() {
+                let has_physical_ula = iface
+                    .ipv6
+                    .iter()
+                    .zip(
+                        iface
+                            .ipv6_addr_flags
+                            .iter()
+                            .map(Some)
+                            .chain(std::iter::repeat(None)),
+                    )
+                    .any(|(n, f)| {
+                        let ip = n.addr();
+                        (ip.segments()[0] & 0xfe00) == 0xfc00
+                            && f.is_none_or(|fl| !fl.deprecated && !fl.tentative)
+                    });
+                if has_physical_ula {
+                    has_nat66_ula_v6 = true;
+                }
+            }
         }
 
         let summary = AdapterSummary {
@@ -869,6 +891,7 @@ fn inspect_local_env() -> LocalEnv {
         primary_physical,
         all_local_v4,
         all_global_v6,
+        has_nat66_ula_v6,
         virtual_lans,
         tun_adapter_name,
         split_tun_adapter_name,
@@ -3291,6 +3314,7 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
+            has_nat66_ula_v6: false,
             virtual_lans: vec![],
             tun_adapter_name: None,
             split_tun_adapter_name: None,
@@ -3439,6 +3463,7 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
+            has_nat66_ula_v6: false,
             virtual_lans: vec![],
             tun_adapter_name: Some("Meta (Wintun Userspace Tunnel)".into()),
             split_tun_adapter_name: None,
@@ -3544,6 +3569,7 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![v6],
+            has_nat66_ula_v6: false,
             virtual_lans: vec![],
             tun_adapter_name: None,
             split_tun_adapter_name: None,
@@ -3605,6 +3631,7 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![local_v6],
+            has_nat66_ula_v6: false,
             virtual_lans: vec![],
             tun_adapter_name: None,
             split_tun_adapter_name: None,
@@ -3746,6 +3773,7 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
+            has_nat66_ula_v6: false,
             virtual_lans: vec!["EasyTier".into()],
             tun_adapter_name: None,
             split_tun_adapter_name: Some("Meta (Wintun)".into()),
@@ -3818,6 +3846,7 @@ mod tests {
             primary_physical: Some(low_mtu_adapter),
             all_local_v4: vec![Ipv4Addr::new(100, 64, 12, 34)],
             all_global_v6: vec![],
+            has_nat66_ula_v6: false,
             virtual_lans: vec![],
             tun_adapter_name: Some("Clash Meta (Wintun)".into()),
             split_tun_adapter_name: None,
@@ -3887,6 +3916,7 @@ mod tests {
             }),
             all_local_v4: vec![Ipv4Addr::new(192, 168, 1, 10)],
             all_global_v6: vec![],
+            has_nat66_ula_v6: false,
             virtual_lans: vec![],
             tun_adapter_name: Some("Meta (Wintun)".into()),
             split_tun_adapter_name: None,
