@@ -1715,9 +1715,19 @@ fn fix_set_private_network(_network_id: &str) -> Result<String> {
 // ---------------------------------------------------------------------------
 
 const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
-const STUN_IPV6_SERVERS: [(&str, u16); 2] = [
-    ("stun.hitv.com", 3478),
-    ("stun.cloudflare.com", 3478),
+
+enum StunV6Target {
+    Literal(&'static str),
+    Host(&'static str, u16),
+}
+
+// Prefer verified anycast IPv6 literals first so campus/ISP DNS servers that strip
+// AAAA records cannot break IPv6 STUN reachability probing.
+const STUN_IPV6_SERVERS: [StunV6Target; 4] = [
+    StunV6Target::Literal("[2606:4700:49::]:3478"),
+    StunV6Target::Literal("[2001:4860:4864:5:8000::1]:19302"),
+    StunV6Target::Host("stun.cloudflare.com", 3478),
+    StunV6Target::Host("stun.l.google.com", 19302),
 ];
 
 fn build_stun_binding_request(tx_id: [u8; 12]) -> [u8; 20] {
@@ -1770,24 +1780,34 @@ fn parse_stun_mapped_v6(buf: &[u8], expected_tx_id: &[u8; 12]) -> Option<std::ne
     fallback_mapped
 }
 
+fn resolve_stun_v6_target(target: &StunV6Target) -> Option<std::net::SocketAddr> {
+    use std::net::{SocketAddr, ToSocketAddrs};
+    match target {
+        StunV6Target::Literal(addr) => addr.parse::<SocketAddr>().ok().filter(|a| matches!(a, SocketAddr::V6(_))),
+        StunV6Target::Host(host, port) => (*host, *port)
+            .to_socket_addrs()
+            .ok()?
+            .find(|a| matches!(a, SocketAddr::V6(_))),
+    }
+}
+
 fn probe_stun_ipv6_fallback() -> Option<std::net::SocketAddrV6> {
-    use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+    use std::net::UdpSocket;
     let sock = UdpSocket::bind("[::]:0").ok()?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(1200)));
     let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
-    for (idx, (host, port)) in STUN_IPV6_SERVERS.iter().enumerate() {
-        let Ok(addrs) = (*host, *port).to_socket_addrs() else {
-            continue;
-        };
-        let Some(target) = addrs.into_iter().find(|a| matches!(a, SocketAddr::V6(_))) else {
+    for (idx, entry) in STUN_IPV6_SERVERS.iter().enumerate() {
+        let Some(target) = resolve_stun_v6_target(entry) else {
             continue;
         };
         let mut tx_id = [0u8; 12];
         tx_id[0] = b'R';
         tx_id[1] = b'C';
         tx_id[2] = idx as u8;
-        let nanos = Instant::now().elapsed().subsec_nanos().to_be_bytes();
-        tx_id[8..12].copy_from_slice(&nanos);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos()) as u64;
+        tx_id[4..12].copy_from_slice(&nanos.to_be_bytes());
         let req = build_stun_binding_request(tx_id);
         if sock.send_to(&req, target).is_err() {
             continue;
@@ -2624,9 +2644,9 @@ fn build_report(
                 .map(|g| {
                     if stun_v6_used {
                         if is_en() {
-                            format!("Mapped IPv6: {g} (verified via domestic STUN — router uses NAT66; overseas relay UDP limited)")
+                            format!("Mapped IPv6: {g} (verified via public IPv6 STUN — router uses NAT66; overseas relay UDP limited)")
                         } else {
-                            format!("外网 IPv6：{g}（国内 STUN 验证可达，路由器开启了 NAT66；海外公共节点 UDP 受限）")
+                            format!("外网 IPv6：{g}（公共 IPv6 STUN 验证可达，路由器开启了 NAT66；海外公共节点 UDP 受限）")
                         }
                     } else if is_en() {
                         format!("Mapped IPv6: {g} (differs from local address — router uses NAT66)")
@@ -2655,9 +2675,9 @@ fn build_report(
                 .map(|g| {
                     if stun_v6_used {
                         if is_en() {
-                            format!("Public IPv6: {g} (verified via domestic STUN; overseas relay UDP limited)")
+                            format!("Public IPv6: {g} (verified via public IPv6 STUN; overseas relay UDP limited)")
                         } else {
-                            format!("公网 IPv6：{g}（国内 STUN 验证可达；海外公共节点 UDP 受限）")
+                            format!("公网 IPv6：{g}（公共 IPv6 STUN 验证可达；海外公共节点 UDP 受限）")
                         }
                     } else if is_en() {
                         format!("Public IPv6: {g}")
@@ -4195,5 +4215,19 @@ mod tests {
         let parsed = parse_stun_mapped_v6(&resp, &tx_id).expect("valid STUN IPv6 response");
         assert_eq!(*parsed.ip(), want_ip);
         assert_eq!(parsed.port(), want_port);
+    }
+
+    #[test]
+    fn stun_v6_literal_targets_parse_as_ipv6_socket_addrs() {
+        let mut literal_count = 0usize;
+        for entry in &STUN_IPV6_SERVERS {
+            if let StunV6Target::Literal(raw) = entry {
+                literal_count += 1;
+                let parsed = resolve_stun_v6_target(entry)
+                    .unwrap_or_else(|| panic!("invalid IPv6 STUN literal: {raw}"));
+                assert!(parsed.is_ipv6(), "expected IPv6 socket addr for {raw}");
+            }
+        }
+        assert!(literal_count >= 2, "expected at least two anycast IPv6 STUN literals");
     }
 }
