@@ -145,13 +145,15 @@ pub struct Candidate {
     pub settled: bool,
     /// Verified physical on-link LAN direct path (confirmed via OS egress interface + prefix).
     pub on_link: bool,
+    /// Direct path using a virtual LAN / overlay VPN interface (Tailscale, EasyTier, ZeroTier, etc.).
+    pub overlay: bool,
     /// Direct path using an IPv6 remote address.
     pub ipv6: bool,
 }
 
 impl Candidate {
     pub fn new(way: Way, score: f64, current: bool) -> Self {
-        Candidate { way, score, current, stale: false, primary: false, healthy: true, settled: true, on_link: false, ipv6: false }
+        Candidate { way, score, current, stale: false, primary: false, healthy: true, settled: true, on_link: false, overlay: false, ipv6: false }
     }
 }
 
@@ -266,7 +268,24 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
     {
         pick = l;
     }
-    // Within the same on-link tier, prefer a healthy IPv6 direct path over IPv4
+    // Within non-on-link direct paths, prefer a healthy native physical path
+    // over a virtual overlay (Tailscale/EasyTier/ZeroTier) unless the overlay
+    // is clearly better.
+    if c[pick].way == Way::Direct
+        && !c[pick].on_link
+        && c[pick].overlay
+        && let Some(native) = lowest(&|i| {
+            c[i].way == Way::Direct
+                && !c[i].on_link
+                && !c[i].overlay
+                && c[i].healthy
+                && !c[i].stale
+        })
+        && !clearly_better(c[pick].score, c[native].score)
+    {
+        pick = native;
+    }
+    // Within the same (on_link, overlay) tier, prefer a healthy IPv6 direct path over IPv4
     // unless IPv4 is clearly better.
     if c[pick].way == Way::Direct
         && !c[pick].ipv6
@@ -274,6 +293,7 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
             c[i].way == Way::Direct
                 && c[i].ipv6
                 && c[i].on_link == c[pick].on_link
+                && c[i].overlay == c[pick].overlay
                 && c[i].healthy
                 && !c[i].stale
         })
@@ -290,6 +310,15 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
             && c[cur].way == Way::Direct
             && !c[cur].on_link
             && !clearly_better(c[cur].score, c[pick].score);
+        let to_native = c[pick].way == Way::Direct
+            && !c[pick].on_link
+            && !c[pick].overlay
+            && c[pick].healthy
+            && !c[pick].stale
+            && c[cur].way == Way::Direct
+            && !c[cur].on_link
+            && c[cur].overlay
+            && !clearly_better(c[cur].score, c[pick].score);
         let to_ipv6 = c[pick].way == Way::Direct
             && c[pick].ipv6
             && c[pick].healthy
@@ -297,6 +326,7 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
             && c[cur].way == Way::Direct
             && !c[cur].ipv6
             && c[pick].on_link == c[cur].on_link
+            && c[pick].overlay == c[cur].overlay
             && !clearly_better(c[cur].score, c[pick].score);
         let leaving_healthy_on_link = c[cur].way == Way::Direct
             && c[cur].on_link
@@ -308,7 +338,7 @@ pub fn choose(c: &[Candidate]) -> Option<usize> {
             if !direct_beats_on_link(c[pick].score, c[cur].score) {
                 pick = cur;
             }
-        } else if !clearly_better(c[pick].score, c[cur].score) && !to_direct && !to_on_link && !to_ipv6 {
+        } else if !clearly_better(c[pick].score, c[cur].score) && !to_direct && !to_on_link && !to_native && !to_ipv6 {
             pick = cur;
         }
     }
@@ -537,13 +567,22 @@ impl PathSelector for Prefer {
             if s.cwnd == 0 && s.rtt.is_zero() {
                 continue;
             }
-            let (way, is_primary, on_link, ipv6) = match psd.network_path().remote() {
+            let (way, is_primary, on_link, overlay, ipv6) = match psd.network_path().remote() {
                 Addr::Relay(url, _) => {
                     let (way, primary) = self.relay_kind(&url, &primary);
-                    (way, primary, false, false)
+                    (way, primary, false, false, false)
                 }
-                Addr::Ip(sa) => (Way::Direct, false, (self.classify)(sa) == EgressKind::PhysicalOnLink, sa.is_ipv6()),
-                _ => (Way::Direct, false, false, false),
+                Addr::Ip(sa) => {
+                    let kind = (self.classify)(sa);
+                    (
+                        Way::Direct,
+                        false,
+                        kind == EgressKind::PhysicalOnLink,
+                        kind == EgressKind::VirtualOverlay,
+                        sa.is_ipv6(),
+                    )
+                }
+                _ => (Way::Direct, false, false, false, false),
             };
             let sent = s.sent_packets.saturating_sub(s.sent_plpmtud_probes);
             let lost = s.lost_packets.saturating_sub(s.lost_plpmtud_probes);
@@ -563,6 +602,7 @@ impl PathSelector for Prefer {
                 healthy,
                 settled: true,
                 on_link,
+                overlay,
                 ipv6,
             };
             if let Some(pos) = paths.iter().position(|p: &iroh::endpoint::transports::PathSelectionData<'_>| {
@@ -794,8 +834,8 @@ mod tests {
 
     #[test]
     fn duplicate_four_tuple_prefers_active_session_over_idle_lobby() {
-        let idle_lobby = Candidate { way: Way::Direct, score: 0.040, current: false, stale: false, primary: false, healthy: true, settled: true, on_link: false, ipv6: false };
-        let lossy_session = Candidate { way: Way::Direct, score: 0.160, current: true, stale: false, primary: false, healthy: false, settled: true, on_link: false, ipv6: false };
+        let idle_lobby = Candidate { way: Way::Direct, score: 0.040, current: false, stale: false, primary: false, healthy: true, settled: true, on_link: false, overlay: false, ipv6: false };
+        let lossy_session = Candidate { way: Way::Direct, score: 0.160, current: true, stale: false, primary: false, healthy: false, settled: true, on_link: false, overlay: false, ipv6: false };
         let (merged, fast, sent) = super::merge_duplicate(idle_lobby, false, 2, lossy_session, true, 500);
         assert!(fast);
         assert_eq!(sent, 500);
@@ -1027,5 +1067,40 @@ mod tests {
 
         // 4. Unhealthy IPv6 does not steal traffic from healthy IPv4.
         assert_eq!(choose(&[v4(6.0, true), v6(6.0, false, false)]), Some(0));
+    }
+
+    #[test]
+    fn native_direct_preferred_over_overlay_ipv6_and_recovers_without_flapping() {
+        let native_v6 = |ms: f64, current: bool, healthy: bool| Candidate {
+            overlay: false,
+            ipv6: true,
+            healthy,
+            ..c(Way::Direct, ms, current)
+        };
+        let native_v4 = |ms: f64, current: bool| Candidate {
+            overlay: false,
+            ipv6: false,
+            ..c(Way::Direct, ms, current)
+        };
+        let overlay_v6 = |ms: f64, current: bool| Candidate {
+            overlay: true,
+            ipv6: true,
+            ..c(Way::Direct, ms, current)
+        };
+
+        // 1. Current overlay IPv6 (8ms) upgrades back to healthy native IPv6 (9ms) once native recovers.
+        assert_eq!(choose(&[overlay_v6(8.0, true), native_v6(9.0, false, true)]), Some(1));
+
+        // 2. Current native IPv6 (9ms) stays on native when overlay IPv6 (8ms) is only slightly faster.
+        assert_eq!(choose(&[overlay_v6(8.0, false), native_v6(9.0, true, true)]), Some(1));
+
+        // 3. Current overlay IPv6 (8ms) also upgrades to native IPv4 (9ms) when no native IPv6 exists.
+        assert_eq!(choose(&[overlay_v6(8.0, true), native_v4(9.0, false)]), Some(1));
+
+        // 4. Current native IPv6 (40ms) yields to overlay IPv6 (8ms) when overlay is clearly better.
+        assert_eq!(choose(&[overlay_v6(8.0, false), native_v6(40.0, true, true)]), Some(0));
+
+        // 5. Unhealthy native IPv6 (8ms) does not steal traffic from healthy overlay IPv6 (10ms).
+        assert_eq!(choose(&[overlay_v6(10.0, true), native_v6(8.0, false, false)]), Some(0));
     }
 }
