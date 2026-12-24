@@ -34,6 +34,8 @@ jobs:
             }
           }
           Invoke-RequiredTests net::tests
+          Invoke-RequiredTests doctor::tests
+          Invoke-RequiredTests toolbar::tests
           Invoke-RequiredTests quality::tests
           Invoke-RequiredTests issue11_
           Invoke-RequiredTests privacy::tests
@@ -43,7 +45,7 @@ jobs:
 
       - name: Build remote-control.exe
         env:
-          RC_BUILD_VERSION: 1.5.0-ustb.2
+          RC_BUILD_VERSION: 1.5.0-ustb.3
         run: cargo build --release --locked -p remote-control
 
       - name: Upload remote-control.exe
